@@ -2,7 +2,7 @@
 // By default, the entire 19 x 19 grid fills its square viewport. Zooming is
 // intentional and may then overflow the viewport for independent panning.
 import {SIZE,CENTER} from './engine.js';
-const DEFAULT_CELL=34,MIN_CELL=12,MAX_CELL=128,STEP=5,GAP=2,PAD=6,FIT_CLEARANCE=2;
+const DEFAULT_CELL=34,MIN_CELL=12,MIN_FIT_CELL=8,MAX_CELL=128,STEP=5,GAP=2,PAD=6,FIT_CLEARANCE=2;
 
 // Text must shrink alongside the physical grid cell. CSS calc() multiplication
 // is not consistently supported by mobile Safari, and a 10px font floor can
@@ -27,7 +27,7 @@ export function fittedCellSize(width,height){
  const available=(side-PAD-GAP*(SIZE-1)-FIT_CLEARANCE)/SIZE;
  // Round DOWN to a CSS subpixel so all 19 cells and their gaps fit, without
  // the scrollbars which would otherwise leave an unwanted bottom/right gutter.
- return Math.max(MIN_CELL,Math.min(MAX_CELL,Math.floor(available*64)/64));
+ return Math.max(MIN_FIT_CELL,Math.min(MAX_CELL,Math.floor(available*64)/64));
 }
 
 export function initBoardZoom(){
@@ -37,7 +37,8 @@ export function initBoardZoom(){
  const output=document.getElementById('board-zoom-level');
  const fitSize=()=>fittedCellSize(view.clientWidth,view.clientHeight);
  const setCell=(next,{anchorX=view.clientWidth/2,anchorY=view.clientHeight/2}={})=>{
-   const size=Math.max(MIN_CELL,Math.min(MAX_CELL,Math.round(next*64)/64));
+   const fitted=fitSize();
+   const size=Math.max(Math.min(MIN_CELL,fitted),Math.min(MAX_CELL,Math.round(next*64)/64));
    const ratio=(size+GAP)/(cell+GAP);
    const oldX=view.scrollLeft+anchorX,oldY=view.scrollTop+anchorY;
    cell=size;board.style.setProperty('--board-cell-size',size+'px');

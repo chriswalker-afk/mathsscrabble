@@ -208,6 +208,11 @@ try{
  await guest.locator('#online-gate').waitFor({state:'hidden'});
  assert.equal(await guest.locator('#rack .tile').count(),8);
  assert.equal(await guest.locator('#online-end-match').isVisible(),false);
+ await host.setViewportSize({width:1212,height:500});
+ assert.equal(await host.locator('.rack-commit-actions').evaluate(el=>
+  el.getBoundingClientRect().bottom<=document.querySelector('.bottom-strip').getBoundingClientRect().top),true,
+ 'the online turn controls fit above the footer on a short screen');
+ await host.setViewportSize({width:1366,height:768});
  assert.notDeepEqual(
    await host.locator('#rack .tile').evaluateAll(nodes=>nodes.map(n=>n.dataset.tileId).sort()),
    await guest.locator('#rack .tile').evaluateAll(nodes=>nodes.map(n=>n.dataset.tileId).sort()),
@@ -345,8 +350,8 @@ try{
  await guest.waitForFunction(()=>!document.querySelector('#online-pass').disabled);
  assert.equal(await guest.locator('#online-pass').isEnabled(),true);
  await guest.locator('#online-pass').click();
- assert.equal(backend.room.match.current,0);
  await host.waitForFunction(()=>!document.querySelector('#online-pass').disabled);
+ assert.equal(backend.room.match.current,0);
  blockGuestSocket=true;
  await guestSocket.close();
  assert.equal(await host.locator('#online-pass').isEnabled(),true);
