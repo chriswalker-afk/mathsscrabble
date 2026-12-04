@@ -3,6 +3,7 @@ import {PILOT_PRESET_NAMES,defaultPilotAlien,getSavedPilotAlien} from './alien/p
 import {paintPilotAvatar,loadPilotArtwork} from './alien/badges.js';
 import {ensureActivePilot} from './achievements/auto-pilot.js';
 import {loadPilots} from './achievements/pilots.js';
+import {isRoomCode,loadRoomSession} from './online-session.js';
 export const LAUNCH_KEY='equa-nova.pending-launch.v1';
 const $=id=>document.getElementById(id);
 const params=new URLSearchParams(location.search);
@@ -35,6 +36,12 @@ const element=(tag,cls,text)=>{
 };
 function renderModes(){
  const parent=$('mode-options');parent.replaceChildren();
+ const rejoin=$('setup-rejoin-room'),room=state.type==='multi'?loadRoomSession(storage):null;
+ rejoin.hidden=!room;
+ if(room){
+  rejoin.href='./online.html#'+room.code;
+  rejoin.textContent='Rejoin room '+room.code+' ↗';
+ }
  const modes=modeLists[state.type];parent.dataset.count=String(modes.length);
  for(const item of modes){
   const node=element('button','mode-option');node.type='button';
@@ -151,8 +158,12 @@ $('launch-form').addEventListener('submit',event=>{
   if(names.some(n=>!n||n.length>20))return fail('Each pilot needs a name of 1–20 characters.');
   if(new Set(names.map(s=>s.toLowerCase())).size!==names.length)return fail('Use a different name for each pilot.');
   const code=$('setup-code').value.trim().toUpperCase();
-  if(state.mode==='join'&&!/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/.test(code))
+  if(state.mode==='join'&&!isRoomCode(code))
    return fail('Enter the six characters in the room code.');
+  if(state.mode==='join'&&loadRoomSession(storage,code)){
+   location.assign('./online.html#'+code);
+   return;
+  }
   const launch={version:1,mode:state.mode,tileSet,turnSeconds:state.turn,gameSeconds:state.game,maxPlayers:state.count,
    names,avatars:state.avatars.slice(0,count).map((id,i)=>avatarFor(id,i)),
    ...(state.mode==='join'?{code}:{})};
@@ -162,3 +173,4 @@ $('launch-form').addEventListener('submit',event=>{
  }catch(err){fail(err?.message||'Your browser could not prepare the game.');}
 });
 render();
+window.addEventListener('pageshow',event=>{if(event.persisted)renderModes();});

@@ -147,18 +147,25 @@ assert.equal(second.room.match.current,0);
 const third=await api(base+'/action',{method:'POST',token:host.token,
   body:mutation(second.room,'pass')});
 assert.equal(third.status,200,JSON.stringify(third));
-const fourth=await api(base+'/action',{method:'POST',token:joined.token,
-  body:mutation(third.room,'pass')});
+const guestEnd=await api(base+'/action',{method:'POST',token:joined.token,
+  body:mutation(third.room,'end-match')});
+assert.equal(guestEnd.status,403,JSON.stringify(guestEnd));
+const endRequest=mutation(third.room,'end-match');
+const fourth=await api(base+'/action',{method:'POST',token:host.token,body:endRequest});
 assert.equal(fourth.status,200,JSON.stringify(fourth));
 assert.equal(fourth.room.phase,'finished');
+assert.equal(fourth.room.match.reason,'host-ended');
 assert.equal(fourth.room.achievementReceipts.filter(x=>x.type==='match-finished').length,1);
-assert.ok(fourth.room.achievementReceipts.every(x=>x.id.includes('-1-')));
+assert.ok(fourth.room.achievementReceipts.every(x=>x.id.includes('-0-')));
 assert.equal(fourth.room.match.standings.length,2);
 assert.ok(fourth.room.match.standings.every(x=>x.net===x.gross-x.penalty));
-const restored=await api(base+'/state',{token:host.token});
+const endReplay=await api(base+'/action',{method:'POST',token:host.token,body:endRequest});
+assert.equal(endReplay.status,200);
+assert.equal(endReplay.room.revision,fourth.room.revision);
+const restored=await api(base+'/state',{token:joined.token});
 assert.equal(restored.status,200,JSON.stringify(restored));
 assert.equal(restored.room.phase,'finished');
 assert.equal(restored.room.achievementReceipts.filter(x=>x.type==='match-finished').length,1);
-assert.ok(restored.room.achievementReceipts.every(x=>x.id.includes('-0-')));
+assert.ok(restored.room.achievementReceipts.every(x=>x.id.includes('-1-')));
 assert.deepEqual(restored.room.match.standings,fourth.room.match.standings);
 console.log('Cloudflare runtime passed: real SQLite Durable Object, host/guest authentication, private hands, turn authority, idempotency, replay, final standings.');

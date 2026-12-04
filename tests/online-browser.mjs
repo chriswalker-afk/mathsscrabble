@@ -11,6 +11,9 @@ const host=await hostContext.newPage(),guest=await guestContext.newPage();
 const errors=[];
 for(const page of [host,guest])page.on('pageerror',err=>errors.push(err.message));
 const backend={room:null,auth:new Map(),created:0,joined:0,actions:0};
+const sockets=new Set();
+const sendRevision=socket=>socket.send(JSON.stringify({type:'revision',revision:backend.room.revision}));
+let blockGuestSocket=false,guestSocket;
 const headers={
  'Access-Control-Allow-Origin':'http://127.0.0.1:4173',
  'Access-Control-Allow-Methods':'GET, POST, OPTIONS',
@@ -43,6 +46,7 @@ async function routeApi(route){
  let body={};try{body=req.postDataJSON()||{};}catch{}
  const bearer=(req.headers().authorization||'').replace(/^Bearer /,'');
  const hash=backend.auth.get(bearer);
+ const initialRevision=backend.room?.revision;
  let result={},status=200;
  try{
    if(parts.length===2&&method==='POST'){
@@ -91,10 +95,21 @@ async function routeApi(route){
  }catch(err){
    status=err.status||500;result={error:err.message||'Unavailable'};
  }
+ if(backend.room&&backend.room.revision!==initialRevision)
+  for(const socket of sockets)sendRevision(socket);
  await route.fulfill({status,headers,contentType:'application/json',body:JSON.stringify(result)});
 }
-for(const context of [hostContext,guestContext])
+for(const context of [hostContext,guestContext]){
  await context.route('http://127.0.0.1:8787/api/**',routeApi);
+ await context.routeWebSocket('ws://127.0.0.1:8787/api/rooms/GHJKLM/ws',socket=>{
+  if(context===guestContext&&blockGuestSocket){void socket.close();return;}
+  if(context===guestContext)guestSocket=socket;
+  sockets.add(socket);
+  socket.onClose(()=>sockets.delete(socket));
+  socket.onMessage(msg=>{if(msg==='ping')socket.send(JSON.stringify({type:'pong'}));});
+  sendRevision(socket);
+ });
+}
 
 const cell=(page,r,c)=>page.locator('.cell[data-index="'+((r+3)*19+(c+3))+'"]');
 async function place(page,symbol,r,c){
@@ -153,6 +168,9 @@ try{
  await guest.locator('#lobby-code').waitFor();
  assert.equal(await guest.locator('#lobby-code').textContent(),'GHJKLM');
  assert.equal(backend.joined,1);
+ await guest.locator('#online-leave-lobby').click();
+ await guest.getByRole('button',{name:'KEEP MY SEAT'}).click();
+ assert.equal(await guest.locator('#online-lobby').isVisible(),true);
  assert.ok((await awards(guest)).includes('O01'),'joining server room credits the joined seat');
  assert.ok((await awards(guest)).includes('O02'),'two pilots connected in the real lobby');
  assert.deepEqual(backend.room.people[1].avatar,defaultPilotAlien(1));
@@ -166,9 +184,6 @@ try{
  const guestKey=await guest.evaluate(()=>JSON.parse(localStorage.getItem('equa-nova.online-room.v1')));
  assert.equal(guestKey.token,'B'.repeat(43));
  assert.notEqual(guestKey.token,hostKey.token);
- // The rooms use revision-only WebSocket messages. When the test has no
- // WebSocket server, the browser fallback poll synchronises the second player.
- await host.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
  await host.locator('#online-lobby-players .online-lobby-player').nth(1).waitFor({state:'attached',timeout:5000});
  assert.equal(await host.locator('#online-lobby-players .online-lobby-player').count(),2);
  assert.ok((await awards(host)).includes('O02'),'host receives lobby milestone on refresh');
@@ -190,9 +205,14 @@ try{
  assert.equal(await active(host),false,'cannot score until an equation is placed');
  assert.equal(backend.room.match.board.length,361);
 
- await guest.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
  await guest.locator('#online-gate').waitFor({state:'hidden'});
  assert.equal(await guest.locator('#rack .tile').count(),8);
+ assert.equal(await guest.locator('#online-end-match').isVisible(),false);
+ await host.setViewportSize({width:1212,height:500});
+ assert.equal(await host.locator('.rack-commit-actions').evaluate(el=>
+  el.getBoundingClientRect().bottom<=document.querySelector('.bottom-strip').getBoundingClientRect().top),true,
+ 'the online turn controls fit above the footer on a short screen');
+ await host.setViewportSize({width:1366,height:768});
  assert.notDeepEqual(
    await host.locator('#rack .tile').evaluateAll(nodes=>nodes.map(n=>n.dataset.tileId).sort()),
    await guest.locator('#rack .tile').evaluateAll(nodes=>nodes.map(n=>n.dataset.tileId).sort()),
@@ -221,17 +241,15 @@ try{
   assert.notDeepEqual(guestAfterShuffle,guestAfterDrag,'waiting pilots can shuffle privately');
   assert.deepEqual([...guestAfterShuffle].sort(),[...guestAfterDrag].sort(),'shuffle preserves private tiles');
   assert.equal(backend.actions,actionCountBeforeShuffle,'shuffle must not contact the game server');
- // A scratch equation on an empty square belongs only to that pilot.
- const plannedCell=cell(guest,8,8),plannedIndex=Number(await plannedCell.getAttribute('data-index'));
+ // Waiting pilots can sort their racks. The game board stays read-only.
+ const waitingCell=cell(guest,8,8),waitingIndex=Number(await waitingCell.getAttribute('data-index'));
  await guest.locator('#rack .tile:not(.wildcard)').first().click();
- assert.equal(await guest.locator('#rack .tile.selected').count(),1,'waiting pilot can select a tile to plan');
- assert.equal(await cell(guest,8,8).getAttribute('data-locked'),'false');
- await plannedCell.click();
- assert.equal(await cell(guest,8,8).evaluate(x=>x.classList.contains('pending')),true);
- assert.equal(await cell(host,8,8).evaluate(x=>x.classList.contains('pending')),false);
- assert.equal(backend.room.match.board[plannedIndex],null,'practice cannot alter shared board');
- assert.equal(await guest.locator('#online-score').isEnabled(),false,
-  'planning a private equation cannot submit on another pilot turn');
+ await guest.keyboard.press('1');
+ await waitingCell.click();
+ await guest.locator('#rack .tile:not(.wildcard)').first().dragTo(waitingCell);
+ assert.equal(await guest.locator('#equals-tile').isEnabled(),false);
+ assert.equal(await guest.locator('#board .pending').count(),0);
+ assert.equal(backend.room.match.board[waitingIndex],null);
  // The preset radio is available while waiting and announces the right alien.
  await guest.locator('#online-callout-open').click();
  assert.equal(await guest.locator('.online-radio-choice').count(),11);
@@ -241,16 +259,12 @@ try{
  assert.equal(backend.room.callouts.at(-1).by,1);
  assert.equal(backend.room.callouts.at(-1).calloutId,'zib');
  assert.equal(backend.room.match.current,0,'sending a callout never spends a turn');
- assert.equal(backend.room.match.board[plannedIndex],null);
- assert.equal(await cell(guest,8,8).evaluate(x=>x.classList.contains('pending')),true,
-  'sending a cosmetic callout must not clear the waiting pilot draft');
+ assert.equal(backend.room.match.board[waitingIndex],null);
  assert.ok((await awards(guest)).includes('O11'),'first radio broadcast unlocks bonus symbol');
  await guest.locator('#online-callout-open').click();
  assert.equal(await guest.locator('.online-radio-choice:not([disabled])').count(),0,
   'once-per-turn limit is reflected in the UI');
  await guest.locator('#online-dialog-close').click();
- // Simulate two-device sync (normally a revision websocket).
- await host.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
  await host.locator('#online-scores .local-score-row[data-player-index="1"] .online-speech-bubble').waitFor({timeout:6000});
  assert.equal(await host.locator('#online-scores .local-score-row[data-player-index="1"] .online-speech-bubble').textContent(),'⟡⋔⟡');
  assert.equal(await host.locator('#online-scores .local-score-row[data-player-index="1"] .alien-player-avatar svg').count(),1,
@@ -291,10 +305,23 @@ try{
  for(const [s,r,c] of [['8',6,3],['+',6,4],['4',6,5],['=',6,6],['1',6,7],['2',6,8]])
    await place(host,s,r,c);
  assert.equal(await host.locator('#online-expression').textContent(),'8+4=12');
+ assert.equal(await host.locator('#online-potential').textContent(),'+23');
+ assert.equal(await guest.locator('#board .pending, #board .occupied').count(),0);
  await host.locator('#online-score').click();
  await host.locator('#ceremony-readout').waitFor({state:'visible',timeout:2500});
  assert.equal(backend.room.match.current,1);
- assert.ok(backend.room.match.players[0].score>0);
+ assert.equal(backend.room.match.players[0].score,23);
+ const scoreboard=(page,index)=>page.locator('#online-scores [data-player-index="'+index+'"] .local-score-points strong');
+ assert.equal(await scoreboard(host,0).textContent(),'23','verified total is visible during scoring');
+ const hostPrivateIds=backend.room.match.players[0].rack.map(t=>t.id);
+ assert.deepEqual(await host.locator('#rack .tile').evaluateAll(nodes=>nodes.map(n=>n.dataset.tileId).sort()),
+  [...hostPrivateIds].sort(),'the replacement rack is visible before the animation ends');
+ assert.equal(await host.locator('#equals-tile').isEnabled(),false,'outgoing pilot cannot play replacement tiles');
+ await guest.waitForFunction(()=>!document.querySelector('#online-pass').disabled);
+ const lockedTiles=page=>page.locator('#board [data-locked="true"]').evaluateAll(nodes=>
+  nodes.map(node=>[node.dataset.index,node.querySelector('.board-tile').textContent]));
+ assert.deepEqual(await lockedTiles(guest),await lockedTiles(host),'both players see the same locked equation');
+ assert.equal(await scoreboard(guest,0).textContent(),'23');
  assert.ok((await awards(host)).includes('O04'),'server-accepted equation earns Verified');
  assert.ok(!(await awards(guest)).includes('O04'),'Bea cannot receive Ari\'s score reward');
  await host.locator('#skip-ceremony').click();
@@ -302,46 +329,50 @@ try{
  assert.match(await host.locator('#online-dialog .achievement-reveal').textContent(),/Verified/i);
  await host.locator('#online-dialog-actions button').first().click();
  assert.equal(await active(host),false,'host cannot score twice in a row');
- // A non-overlapping waiting-time draft remains private and intact after
- // the opponent scores and the synchronized match turn changes.
- await guest.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
- assert.equal(await cell(guest,8,8).evaluate(x=>x.classList.contains('pending')),true,
-  'opponent turns do not wipe valid private planning');
- assert.equal(await guest.locator('#online-score').isEnabled(),true,
-  'private draft becomes eligible for normal submission only on your own turn');
- await guest.locator('#online-clear').click();
- assert.equal(await cell(guest,8,8).evaluate(x=>x.classList.contains('pending')),false);
-
-
- // Reconnection restores only the host's own private rack and the shared board.
- await host.reload({waitUntil:'domcontentloaded'});
+ // Going home and taking the multiplayer shortcut restores the existing seat.
+ await host.locator('.top-actions a[href="./index.html"]').click();
+ await host.locator('#home-multi').click();
+ await host.getByRole('link',{name:/Rejoin room GHJKLM/}).click();
  await host.locator('#online-gate').waitFor({state:'hidden'});
+ assert.equal(backend.created,1);
+ assert.equal(backend.joined,1);
+ assert.equal(await host.locator('#online-pass').isEnabled(),false);
  assert.equal(await host.locator('#rack .tile').count(),8);
  assert.equal(await cell(host,6,6).getAttribute('data-locked'),'true');
  assert.equal(backend.room.match.players[1].score,0);
- const hostPrivateIds=backend.room.match.players[0].rack.map(t=>t.id);
  const guestPrivateIds=backend.room.match.players[1].rack.map(t=>t.id);
  const hostDisplayed=await host.locator('#rack .tile').evaluateAll(nodes=>nodes.map(n=>n.dataset.tileId));
  assert.ok(hostDisplayed.every(id=>hostPrivateIds.includes(id)));
  assert.ok(hostDisplayed.every(id=>!guestPrivateIds.includes(id)),
    'host must not receive any opponent rack tiles');
 
- await guest.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+ await guest.reload({waitUntil:'domcontentloaded'});
  await guest.waitForFunction(()=>!document.querySelector('#online-pass').disabled);
  assert.equal(await guest.locator('#online-pass').isEnabled(),true);
  await guest.locator('#online-pass').click();
- assert.equal(backend.room.match.current,0);
- await host.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
  await host.waitForFunction(()=>!document.querySelector('#online-pass').disabled);
+ assert.equal(backend.room.match.current,0);
+ blockGuestSocket=true;
+ await guestSocket.close();
  assert.equal(await host.locator('#online-pass').isEnabled(),true);
  await host.locator('#online-pass').click();
- await guest.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
- await guest.waitForFunction(()=>!document.querySelector('#online-pass').disabled);
- await guest.locator('#online-pass').click();
- await host.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
- await host.waitForFunction(()=>!document.querySelector('#online-pass').disabled);
- await host.locator('#online-pass').click();
+ await guest.waitForFunction(()=>!document.querySelector('#online-pass').disabled,null,{timeout:7500});
+ assert.equal(backend.room.match.current,1);
+ await host.setViewportSize({width:320,height:700});
+ const endButton=await host.locator('#online-end-match').boundingBox();
+ assert.ok(endButton&&endButton.x+endButton.width<=320,'host can reach End Match on a narrow phone');
+ await host.locator('#online-end-match').click();
+ await host.getByRole('button',{name:'KEEP PLAYING'}).click();
+ assert.equal(backend.room.phase,'playing');
+ await host.setViewportSize({width:1366,height:768});
+ await host.locator('#online-end-match').click();
+ await host.getByRole('button',{name:'END FOR EVERYONE'}).click();
+ await host.getByRole('heading',{name:'Final standings'}).waitFor({timeout:6000});
+ await guest.getByRole('heading',{name:'Final standings'}).waitFor({timeout:7500});
  assert.equal(backend.room.phase,'finished');
+ assert.equal(backend.room.match.finishedReason,'host-ended');
+ assert.match(await guest.locator('#online-dialog-body').textContent(),/the host ended the match/i);
+ assert.equal(await guest.locator('#online-pass').isEnabled(),false);
  assert.equal(backend.room.match.finalScores.length,2);
  // Room rule transitions complete before the async browser response finishes.
  // Wait for the authenticated pilot's completion receipts to be ingested.
@@ -362,6 +393,12 @@ try{
  assert.equal(await host.locator('.online-result .alien-player-avatar svg').count(),2);
  assert.equal(await host.locator('.online-result').first().locator('[data-layer="head"]').count(),1);
  await host.locator('#online-dialog-close').click();
+ assert.equal(await host.locator('#online-standings-label').textContent(),'FINAL NET SCORES');
+ for(const standing of backend.room.match.finalScores)
+  assert.equal(await scoreboard(host,standing.index).textContent(),String(standing.net));
+ await guest.locator('#online-dialog-close').click();
+ for(const standing of backend.room.match.finalScores)
+  assert.equal(await scoreboard(guest,standing.index).textContent(),String(standing.net));
  await host.setViewportSize({width:390,height:844});
  const mobile=await host.evaluate(()=>({
    width:innerWidth,scrollWidth:document.documentElement.scrollWidth,

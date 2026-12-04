@@ -12,6 +12,11 @@
 .online-connection{border:1px solid #587a87;border-radius:5px;padding:5px 9px;color:#9ec2c7;font-size:9px;font-weight:850;letter-spacing:.08em;white-space:nowrap}
 .online-connection.is-live{color:#b1f3d8;border-color:#5baf8e;background:#214b42}
 .online-connection.is-reconnecting{color:#e9d08c;border-color:#937e53}
+#online-end-match{color:#ffe0c6;border-color:#a97b6d}
+@media(max-width:600px){
+ #app .top-actions #online-end-match{font-size:0}
+ #online-end-match::after{content:"END";font-size:9px}
+}
 .online-current{padding:7px 9px;border-left:2px solid #8bcbaf;background:#123040;color:#cee1da;font-size:11px;line-height:1.55}
 .online-bag{display:flex;flex-direction:column;gap:4px;width:100%;align-items:flex-start;min-height:55px}
 .online-bag small{width:100%}

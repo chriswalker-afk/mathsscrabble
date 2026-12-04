@@ -1,4 +1,5 @@
-import {ONLINE_API,ONLINE_SESSION_KEY} from './online-config.js';
+import {ONLINE_API} from './online-config.js';
+import {isRoomCode,loadRoomSession,saveRoomSession,forgetRoomSession} from './online-session.js';
 import {SIZE,CENTER,coords,pos,bonusAt,inspectPlacement,scoreMove,
   BLANK_KINDS,isBlank,reorderRack,freeExchangeReason} from './engine.js';
 import {buildScoringCeremony,ceremonyDurationMs} from './score-ceremony.js';
@@ -24,8 +25,8 @@ const $=id=>document.getElementById(id);
 const EMPTY_BOARD=Array(SIZE*SIZE).fill(null);
 const state={
  view:null,code:null,token:null,pending:{},order:[],rackOrder:[],
- selected:null,swapping:false,swapIds:new Set(),busy:false,
- ws:null,connection:'offline',lastRevision:0,reconnectDelay:2500,
+ selected:null,swapping:false,swapIds:new Set(),busy:false,entering:false,
+ ws:null,connection:'offline',lastSocketSignal:0,lastRevision:0,reconnectDelay:2500,
  reconnectTimer:null,refreshing:false,wantedRevision:0,ceremony:null,focusIndex:pos(CENTER,CENTER),
  lastResultRevision:0,shownResults:false,pendingRequest:null,notice:'',
  lastCalloutId:null,calloutTimer:null,lastErrorAt:0,pendingOnlineAwards:[]
@@ -113,15 +114,15 @@ function initOnlineAlienPicker(){
 }
 const safeText=value=>String(value??'').replace(/&/g,'&amp;').replace(/</g,'&lt;')
   .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-const codes=/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
 const formatTime=ms=>{
  const seconds=Math.max(0,Math.ceil(ms/1000));
  return String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');
 };
 const current=()=>state.view?.match;
 const me=()=>state.view?.you;
-const canPlan=()=>state.view?.phase==='playing'&&Boolean(current())&&!state.busy&&!state.ceremony;
-const myTurn=()=>canPlan()&&current()?.current===me()?.index;
+const canArrangeRack=()=>state.view?.phase==='playing'&&Boolean(current())&&!state.busy;
+const ownsTurn=()=>state.view?.phase==='playing'&&current()?.current===me()?.index;
+const myTurn=()=>canArrangeRack()&&!state.ceremony&&ownsTurn();
 const recentCallouts=()=>visibleCallouts(current()?.callouts);
 // Each pilot's message expires individually, even on a restored room.
 function scheduleCalloutExpiry(){
@@ -169,14 +170,18 @@ const gateError=(text)=>{
  $('online-gate-error').textContent=text;
  $('online-gate-error').hidden=!text;
 };
-const sessionStore=()=>{
- if(!storage)return;
- try{
-  if(state.code&&state.token)storage.setItem(ONLINE_SESSION_KEY,
-    JSON.stringify({code:state.code,token:state.token}));
-  else storage.removeItem(ONLINE_SESSION_KEY);
- }catch{}
-};
+function savedRoomForEntry(){
+ const invite=location.hash.slice(1).toUpperCase();
+ return loadRoomSession(storage,isRoomCode(invite)?invite:null);
+}
+function updateEntryControls(){
+ const saved=savedRoomForEntry(),rejoin=$('online-rejoin');
+ rejoin.hidden=!saved;
+ if(saved)rejoin.textContent='Rejoin room '+saved.code+' →';
+ rejoin.disabled=state.entering;
+ $('online-create-button').disabled=state.entering;
+ $('online-join-button').disabled=state.entering;
+}
 const requestId=()=>crypto.randomUUID();
 async function requestApi(path,{method='GET',body,auth=false}={}){
  const headers={'Accept':'application/json'};
@@ -206,6 +211,12 @@ const roomPath=()=>'/api/rooms/'+state.code;
 function reconcileOnlineDraft(oldMatch,newMatch){
  if(!oldMatch||!newMatch)return 0;
  const owned=new Set((newMatch.rack||[]).map(t=>t.id));
+ state.rackOrder=state.rackOrder.filter(id=>owned.has(id));
+ if(oldMatch.turn!==newMatch.turn||oldMatch.current!==newMatch.current){
+  state.pending={};state.order=[];state.selected=null;
+  state.swapping=false;state.swapIds.clear();
+  return 0;
+ }
  let dropped=0;
  for(const [index,tile] of Object.entries(state.pending)){
   if(newMatch.board[Number(index)]!=null||(tile.value!=='='&&!owned.has(tile.id))){
@@ -215,15 +226,13 @@ function reconcileOnlineDraft(oldMatch,newMatch){
  state.order=state.order.filter(index=>state.pending[index]);
  if(state.selected!=='equals'&&state.selected&&!owned.has(state.selected))state.selected=null;
  for(const id of state.swapIds)if(!owned.has(id))state.swapIds.delete(id);
- if(oldMatch.turn!==newMatch.turn||oldMatch.current!==newMatch.current){
-  state.swapping=false;state.swapIds.clear();
- }
  return dropped;
 }
 const saveRoomFromServer=(payload,{reset=false}={})=>{
  const old=state.view,view=payload.room||payload;
- if(!view||!codes.test(view.code))throw new Error('Invalid room response.');
+ if(!isRoomCode(view?.code))throw new Error('Invalid room response.');
  const fresh=reset||!old||old.code!==view.code;
+ if(!fresh&&view.revision<old.revision)return;
  let lostDraft=0;
  if(fresh){
   state.pending={};state.order=[];state.rackOrder=[];state.swapIds.clear();
@@ -256,7 +265,7 @@ const saveRoomFromServer=(payload,{reset=false}={})=>{
  }
  updateOnlineAwardLabel();
  if(view.you?.avatar)state.alienDraft=safePilotAlien(view.you.avatar,view.you.index);
- if(!state.ceremony)render();
+ render({previousBoard:state.ceremony?old?.match?.board:null});
  if(lostDraft>0)showNotice('Shared tiles changed. Conflicting private draft tiles were returned to your rack.',false,'warning');
  if(view.phase==='finished'&&!state.shownResults&&!state.ceremony&&!state.busy){
   state.shownResults=true;queueMicrotask(showResults);
@@ -305,15 +314,19 @@ function connectSocket(){
  state.ws=ws;
  ws.onopen=()=>{
    if(state.ws!==ws)return;
+   state.lastSocketSignal=Date.now();
    state.reconnectDelay=2500;
    setConnection('live');
  };
  ws.onmessage=event=>{
+   if(state.ws!==ws)return;
+   state.lastSocketSignal=Date.now();
    let msg;
    try{msg=JSON.parse(event.data);}catch{return;}
    if(msg.type==='expired'){
-     showNotice('This room has expired. Create or join a new room.',true);
-     clearSession();return;
+     clearSession();
+     gateError('This room has expired. Create or join a new room.');
+     return;
    }
    if(msg.type==='revision'&&msg.revision>state.lastRevision){
      state.wantedRevision=Math.max(state.wantedRevision,msg.revision);
@@ -326,6 +339,7 @@ function connectSocket(){
    state.ws=null;setConnection('reconnecting');
    // Background tabs do not reconnect repeatedly while students are away.
    if(document.hidden)return;
+   void refreshRoom();
    state.reconnectTimer=setTimeout(()=>{
      if(!state.code||!state.token||document.hidden)return;
      // The room sends its current revision on WebSocket connection. A state
@@ -336,41 +350,47 @@ function connectSocket(){
  };
 }
 function clearSession(){
+ forgetRoomSession(storage,state.code,state.token);
  disconnectSockets();state.view=null;state.code=null;state.token=null;
  if(state.calloutTimer)clearTimeout(state.calloutTimer);
  state.calloutTimer=null;state.lastCalloutId=null;state.lastErrorAt=0;
  $('online-callout-live').textContent='';
  state.pending={};state.order=[];state.rackOrder=[];state.swapIds.clear();
- state.busy=false;state.wantedRevision=0;state.ceremony=null;state.shownResults=false;
+ state.selected=null;state.swapping=false;state.pendingRequest=null;
+ state.busy=false;state.lastRevision=0;state.wantedRevision=0;state.ceremony=null;state.shownResults=false;
  state.pendingOnlineAwards=[];
  history.replaceState(null,'',location.pathname);
- sessionStore();setConnection('offline');
+ setConnection('offline');
  render();gateError('');
 }
 async function refreshRoom(){
  if(!state.code||!state.token||state.refreshing||state.busy)return;
+ const {code,token}=state;
  state.refreshing=true;
  let updated=false;
  try{
    const response=await requestApi(roomPath()+'/state',{auth:true});
-   saveRoomFromServer(response);
+   if(state.code!==code||state.token!==token)return;
+   if(response.room.revision!==state.lastRevision)saveRoomFromServer(response);
    updated=true;
    if(state.connection!=='live')setConnection('polling');
  }catch(err){
+   if(state.code!==code||state.token!==token)return;
    setConnection('reconnecting');
    if(err.status===401||err.status===404||err.status===410){
-     const code=state.code;clearSession();
+     clearSession();
      $('online-join-code').value=code;
-     gateError('Saved access is no longer valid. Rejoin the room using its code.');
+     gateError('Your saved seat is unavailable. You can join again if the lobby is still open.');
    }else showNotice(err.message,true);
  }finally{
    state.refreshing=false;
    // Only issue another request if a newer revision arrived mid-fetch.
-   if(updated&&!state.busy&&state.wantedRevision>state.lastRevision)
+   if((updated||state.code!==code||state.token!==token)&&!state.busy&&state.wantedRevision>state.lastRevision)
      queueMicrotask(()=>void refreshRoom());
  }
 }
 function showEntry(){
+ updateEntryControls();
  updateOnlineAwardLabel();
  if($('online-pilot-picker').parentElement!==$('online-avatar-entry-slot'))
   $('online-avatar-entry-slot').append($('online-pilot-picker'));
@@ -433,16 +453,16 @@ function renderStandings(){
  const v=state.view,match=v?.match;
  const container=$('online-scores');container.replaceChildren();
  if(!match)return;
- const displayed=match.players.map((p,i)=>({...p,displayScore:
-  state.ceremony&&i===state.ceremony.player?
-   state.ceremony.start+state.ceremony.awarded:p.score}));
- const top=Math.max(...displayed.map(x=>x.displayScore));
+ const finalScores=new Map((match.standings||[]).map(p=>[p.index,p]));
+ const top=Math.max(...match.players.map(p=>p.score));
  const recent=new Map(recentCallouts().map(x=>[x.by,x]));
- for(const p of displayed){
+ for(const p of match.players){
+  const final=finalScores.get(p.index),scoreValue=final?.net??p.score;
+  const leader=final?final.winner:p.score===top&&p.score>0;
   const line=recent.get(p.index),signal=CALLOUT_BY_ID[line?.calloutId];
   const row=document.createElement('div');
   row.className='local-score-row'+(p.index===match.current&&v.phase==='playing'?' is-active':'')+
-   (p.displayScore===top&&p.displayScore>0?' is-leader':'')+
+   (leader?' is-leader':'')+
    (signal?' has-callout':'');
   row.dataset.playerIndex=String(p.index);
   const avatar=document.createElement('span');avatar.className='local-score-avatar';
@@ -450,7 +470,7 @@ function renderStandings(){
   const name=document.createElement('span');name.className='local-score-name';name.textContent=p.name+
    (p.index===v.you.index?' · YOU':'');
   const score=document.createElement('span');score.className='local-score-points';
-  const strong=document.createElement('strong');strong.textContent=p.displayScore;
+  const strong=document.createElement('strong');strong.textContent=scoreValue;
   const small=document.createElement('small');small.textContent=p.rackCount+' TILES';
   score.append(strong,small);row.append(avatar,name,score);
   if(signal){
@@ -460,18 +480,20 @@ function renderStandings(){
    bubble.setAttribute('aria-hidden','true');
    row.append(bubble);
   }
-  row.setAttribute('aria-label',p.name+': '+p.displayScore+' points');
+  row.setAttribute('aria-label',p.name+': '+scoreValue+(final?' net points':' points'));
   container.append(row);
  }
 }
-function renderBoard(){
+function renderBoard(previousBoard){
  const board=$('board'),view=state.view,match=view?.match;
  const lockedBoard=match?.board||EMPTY_BOARD;
  const focus=board.contains(document.activeElement);
  const preview=inspectPlacement(lockedBoard,state.pending);
- const playing=canPlan(),nodes=[];
+ const playing=myTurn(),nodes=[];
  for(let i=0;i<SIZE*SIZE;i++){
    const [r,c]=coords(i),locked=lockedBoard[i],pending=state.pending[i];
+   // Preserve the scoring animation on existing tiles while new moves arrive.
+   if(previousBoard&&Boolean(previousBoard[i])===Boolean(locked))continue;
    const tile=pending||locked,bonus=bonusAt(r,c);
    const node=document.createElement('button');node.type='button';
    node.className='cell'+(bonus?' bonus-'+bonus.toLowerCase():'')+
@@ -503,16 +525,17 @@ function renderBoard(){
      }
    });
    if(pending&&playing)enableTileDrag(node,{kind:'pending',index:i},onTileDrop);
-   nodes.push(node);
+   if(previousBoard)board.children[i].replaceWith(node);
+   else nodes.push(node);
  }
- board.replaceChildren(...nodes);
+ if(!previousBoard)board.replaceChildren(...nodes);
  if(focus)board.querySelector('[data-index="'+state.focusIndex+'"]')?.focus({preventScroll:true});
 }
 function renderRack(){
  const v=state.view,match=v?.match;
  const all=visibleRack();
  const used=new Set(Object.values(state.pending).filter(t=>t.value!=='=').map(t=>t.id));
- const rack=all.filter(t=>!used.has(t.id)),enabled=canPlan();
+ const rack=all.filter(t=>!used.has(t.id)),enabled=canArrangeRack();
  const root=$('rack');root.replaceChildren();
  for(const [index,tile] of rack.entries()){
    const button=document.createElement('button');button.type='button';
@@ -531,7 +554,7 @@ function renderRack(){
      'Blank '+BLANK_KINDS[tile.blank].label+', zero points':'Tile '+tile.value+', '+tile.points+' points');
    button.setAttribute('aria-pressed',String(state.selected===tile.id||state.swapIds.has(tile.id)));
    button.onclick=e=>{
-     if(wasDragClick(e))return;
+     if(wasDragClick(e)||!myTurn())return;
      if(state.swapping){
        if(tile.pairId){
          const pair=all.filter(t=>t.pairId===tile.pairId);
@@ -546,34 +569,35 @@ function renderRack(){
  }
  $('online-rack-count').textContent=rack.length+' / '+kitRackSize(v?.tileSet);
  $('online-shuffle').disabled=!enabled||state.swapping||rack.length<2;
- $('equals-tile').disabled=!enabled||state.swapping;
+ $('equals-tile').disabled=!myTurn()||state.swapping;
  $('equals-tile').classList.toggle('selected',state.selected==='equals');
  $('online-rack-label').textContent=match?'YOUR PRIVATE RACK · '+v.you.name.toUpperCase():'YOUR PRIVATE RACK';
 }
 function renderPreview(){
  const board=current()?.board||EMPTY_BOARD,preview=inspectPlacement(board,state.pending);
  const eligible=Boolean(freeExchangeReason(current()?.rack||[]))&&!current()?.freeExchangeUsed&&state.swapIds.size<=1;
- const can=myTurn(),planning=canPlan();
+ const can=myTurn();
  $('equation-preview').dataset.state=state.swapping?'swap':preview.status;
  $('equation-preview').classList.toggle('ceremony-active',Boolean(state.ceremony));
  $('ceremony-readout').hidden=!state.ceremony;
  $('online-expression').textContent=state.swapping?'TILE EXCHANGE':preview.text||'—';
  $('online-preview-status').textContent=state.swapping?
   (eligible?'Select one tile for a free swap; swapping several costs your turn.':'Choose tiles to replace; exchanging uses the turn.'):
-  can?preview.feedback:planning?'PRIVATE DRAFT · '+preview.feedback:'Wait for the match to begin.';
+  can?preview.feedback:state.view?.phase==='playing'?'Tiles can be placed on your turn.':
+  state.view?.phase==='finished'?'This match is complete.':'Wait for the match to begin.';
  $('online-potential').textContent=preview.ready&&!state.swapping?
   '+'+scoreMove(board,state.pending,preview,{rackSize:kitRackSize(state.view?.tileSet)}).total:'—';
  $('online-score').disabled=!can||state.swapping||!Object.keys(state.pending).length;
- $('online-clear').disabled=!planning||(!state.swapping&&!state.selected&&!Object.keys(state.pending).length);
+ $('online-clear').disabled=!can||(!state.swapping&&!state.selected&&!Object.keys(state.pending).length);
  $('online-clear').textContent=state.swapping?'× CANCEL':'× CLEAR';
  $('online-clear').setAttribute('aria-label',state.swapping?'Cancel tile swap':'Clear all unscored placements');
  $('online-pass').disabled=!can;
  $('online-swap').disabled=!can||(current()?.bagCount||0)<1;
  $('online-swap').textContent=state.swapping?
   '⇄ CONFIRM ('+state.swapIds.size+')':eligible?'⇄ FREE SWAP':'⇄ SWAP';
- $('online-undo').disabled=!planning||!state.order.length;
+ $('online-undo').disabled=!can||!state.order.length;
 }
-function render(){
+function render({previousBoard=state.ceremony?current()?.board:null}={}){
  const v=state.view,match=v?.match;
  if(!v){showEntry();}
  else if(v.phase==='lobby'){showLobby();}
@@ -584,19 +608,22 @@ function render(){
  $('online-room-code').textContent=v?.code||'······';
  $('online-room-code').title=v?.code?'Room '+v.code:'';
  $('online-share').disabled=!v;
+ $('online-end-match').hidden=v?.phase!=='playing'||!v.you.host;
+ $('online-end-match').disabled=state.busy||Boolean(state.ceremony);
+ $('online-standings-label').textContent=v?.phase==='finished'?'FINAL NET SCORES':'LIVE STANDINGS';
  $('online-title').textContent=v?
    v.phase==='lobby'?'WAITING · ROOM '+v.code:
    v.phase==='finished'?'SIGNAL CLASH · FINAL SCORES':
    'SIGNAL CLASH · ROOM '+v.code:'SIGNAL CLASH · ONLINE';
- $('online-game-clock').textContent=match?.gameDeadline?formatTime(match.gameDeadline-Date.now()):
+ $('online-game-clock').textContent=v?.phase==='finished'?'MATCH ENDED':match?.gameDeadline?formatTime(match.gameDeadline-Date.now()):
    v?.gameSeconds?Math.round(v.gameSeconds/60)+' min game':'NO GAME LIMIT';
- $('online-clock').textContent=match?.deadline?formatTime(match.deadline-Date.now()):
+ $('online-clock').textContent=v?.phase==='finished'?'—':match?.deadline?formatTime(match.deadline-Date.now()):
    v?.turnSeconds?v.turnSeconds+'s':'NO TIMER';
  $('online-current').replaceChildren();
  const currentText=document.createElement('span');
  currentText.textContent=v?.phase==='finished'?'Match finished. Check the final standings.':
-   match?(myTurn()?'Your turn: build a correct BIDMAS equation.':
-      match.players[match.current].name+' is playing. Prepare a private draft while you wait.'):'Waiting for pilots to join.';
+   match?(ownsTurn()?'Your turn: build a correct BIDMAS equation.':
+      match.players[match.current].name+' is playing. Your rack is ready for your next turn.'):'Waiting for pilots to join.';
  if(match&&v.phase==='playing'){
    const portrait=document.createElement('span');
    paintPilotAvatar(portrait,match.players[match.current].avatar,match.current,
@@ -608,7 +635,7 @@ function render(){
  $('online-bag').disabled=!match;
  $('app').dataset.onlineTurn=String(myTurn());
  $('online-rack-hint').textContent=match&&v.phase==='playing'?
-  (myTurn()?'YOUR TURN · READY TO SCORE':'PRACTICE · ONLY YOU SEE THIS'):'';
+  (ownsTurn()?'YOUR TURN':'WAITING FOR YOUR TURN'):'';
  $('online-callout-open').disabled=!match||v.phase!=='playing'||state.busy;
  $('online-callout-status').textContent=match&&v.phase==='playing'?
   (match.sentCalloutThisTurn?'Sent · ready next turn':'1 available this turn'):
@@ -621,17 +648,17 @@ function render(){
      (m.type==='timeout'?'TIME OUT':m.type.toUpperCase().replace('-',' '));
    row.append(who,what);return row;
  }));
- renderStandings();renderCalloutStage();renderBoard();renderRack();renderPreview();
+ renderStandings();renderCalloutStage();renderBoard(previousBoard);renderRack();renderPreview();
 }
 function removePending(i){
- if(!state.pending[i])return;
+ if(!myTurn()||!state.pending[i])return;
  const prior=state.pending[i];delete state.pending[i];
  state.order=state.order.filter(x=>x!==i);
  if(prior.value!=='=')state.selected=prior.id;
  render();
 }
 function placeAt(index){
- if(!canPlan()||state.swapping)return;
+ if(!myTurn()||state.swapping)return;
  if(state.pending[index])return removePending(index);
  if(current()?.board[index]||!state.selected)return;
  if(state.selected==='equals'){
@@ -641,7 +668,10 @@ function placeAt(index){
  const tile=visibleRack().find(t=>t.id===state.selected);
  if(!tile||Object.values(state.pending).some(t=>t.id===tile.id))return;
  if(isBlank(tile)){
+   const turn=current().turn;
    showWildcard(tile,value=>{
+     if(!myTurn()||current().turn!==turn||current().board[index]||state.pending[index]||
+       !current().rack.some(t=>t.id===tile.id))return;
      state.pending[index]={...tile,value,points:0};state.order.push(index);
      state.selected=null;render();
    });
@@ -650,8 +680,9 @@ function placeAt(index){
  state.pending[index]=tile;state.order.push(index);state.selected=null;render();
 }
 function onTileDrop(payload,target){
- if(!canPlan()||state.swapping)return;
+ if(!canArrangeRack()||state.swapping)return;
  if(target.kind==='board'){
+   if(!myTurn())return;
    if(payload.kind==='pending'){
      if(payload.index===target.index)return;
      if(current()?.board[target.index])return;
@@ -746,7 +777,8 @@ function showResults(){
  state.shownResults=true;
  const content=document.createElement('div');
  const intro=document.createElement('p');
- intro.textContent=match.reason==='time-limit'?'The match timer ended the game. All remaining rack points are deducted.':
+ intro.textContent=match.reason==='host-ended'?'The host ended the match.':
+   match.reason==='time-limit'?'The match timer ended the game.':
    match.reason==='stalled'?
    'Two full circuits without scoring ended the match.':'A pilot went out after the bag emptied.';
  content.append(intro);
@@ -867,12 +899,12 @@ async function copyInvite(){
 $('online-share').onclick=copyInvite;
 $('lobby-copy').onclick=copyInvite;
 $('online-bag').onclick=showBag;
-$('equals-tile').onclick=()=>{if(!canPlan()||state.swapping)return;
+$('equals-tile').onclick=()=>{if(!myTurn()||state.swapping)return;
  state.selected=state.selected==='equals'?null:'equals';render();};
-$('online-undo').onclick=()=>{if(!canPlan()||!state.order.length)return;
+$('online-undo').onclick=()=>{if(!myTurn()||!state.order.length)return;
  removePending(state.order.at(-1));};
 $('online-shuffle').onclick=()=>{
- if(!canPlan()||state.swapping)return;
+ if(!canArrangeRack()||state.swapping)return;
  const placed=new Set(Object.values(state.pending).filter(tile=>tile.value!=='=').map(tile=>tile.id));
  const all=visibleRack();
  if(all.filter(tile=>!placed.has(tile.id)).length<2)return;
@@ -882,7 +914,7 @@ $('online-shuffle').onclick=()=>{
  showNotice('Your rack was shuffled privately. No turn used.');
 };
 $('online-clear').onclick=()=>{
- if(!canPlan())return;
+ if(!myTurn())return;
  state.pending={};state.order=[];state.swapIds.clear();state.swapping=false;
  state.selected=null;render();
 };
@@ -924,7 +956,7 @@ async function retryPending(){
    const response=await requestApi(roomPath()+'/'+pending.endpoint,{method:'POST',auth:true,body:pending.request});
    state.pendingRequest=null;saveRoomFromServer(response);
    if(response.event?.type==='scored')void playScoring(response.event);
- }catch(err){showNotice(err.message,true);await refreshRoom();}
+ }catch(err){showNotice(err.message,true);state.busy=false;await refreshRoom();}
  finally{
    state.busy=false;render();
    if(state.wantedRevision>state.lastRevision)void refreshRoom();
@@ -943,12 +975,10 @@ function ceremonyReadout(ctl,label){
  $('ceremony-step').textContent=label;
  $('ceremony-meter-fill').style.width=Math.max(0,Math.min(100,
    100*ctl.awarded/Math.max(1,ctl.total)))+'%';
- const score=$('online-scores').querySelector('[data-player-index="'+ctl.player+'"] .local-score-points strong');
- if(score)score.textContent=String(ctl.start+ctl.awarded);
 }
 function endScoring(ctl){
  if(!ctl||state.ceremony!==ctl||ctl.finished)return;
- ctl.finished=true;state.ceremony=null;state.busy=false;
+ ctl.finished=true;state.ceremony=null;
  clearCeremony();$('ceremony-readout').hidden=true;
  $('equation-preview').classList.remove('ceremony-active');
  render();
@@ -986,11 +1016,9 @@ async function playScoring(event){
  const points=event.points,move=event.move;
  if(!points||!move)return;
  const stages=buildScoringCeremony(points);
- const match=current(),player=event.by;
- const ctl={start:match.players[player].score-points.total,
-   awarded:0,total:points.total,stages,move,points,player,
+ const ctl={awarded:0,total:points.total,stages,move,points,
    tileCount:stages.filter(s=>s.kind==='tile').length,tiles:0,finished:false};
- state.ceremony=ctl;state.busy=true;render();ceremonyReadout(ctl,'READY TO TRANSFER');
+ state.ceremony=ctl;render();ceremonyReadout(ctl,'READY TO TRANSFER');
  if(document.hidden||matchMedia('(prefers-reduced-motion: reduce)').matches){
    endScoring(ctl);return;
  }
@@ -1065,9 +1093,56 @@ $('online-start-match').onclick=async()=>{
  const result=await mutate('start',{});
  if(result)showNotice('Match started! Build equations with BIDMAS.');
 };
+$('online-end-match').onclick=()=>{
+ if(state.view?.phase!=='playing'||!me()?.host||state.busy||state.ceremony)return;
+ showDialog('ROOM '+state.code,'End the match for everyone?',
+  'This ends play immediately and shows the final standings after deducting unused rack points.',
+  [{label:'KEEP PLAYING',primary:true},{label:'END FOR EVERYONE',action:async()=>{
+   const result=await mutate('action',{type:'end-match'});
+   if(result?.event?.type==='match-ended')showResults();
+  }}]);
+};
+function openRoom(data,token,message,{newSeat=false}={}){
+ state.token=token;
+ saveRoomFromServer(data,{reset:true});
+ if(newSeat){
+  bindOnlineRoom(storage,state.view);
+  const rewards=ingestOnlineEvidence(storage,state.view).awarded;
+  if(rewards.length)showAchievementToast(rewards);
+  updateOnlineAwardLabel();
+ }
+ saveRoomSession(storage,state.code,state.token);
+ history.replaceState(null,'',location.pathname+'#'+state.code);
+ connectSocket();
+ showNotice(message,false,'success');
+}
+function setEntering(value){
+ state.entering=value;
+ updateEntryControls();
+}
+async function resumeRoom(session){
+ if(!session||state.entering||state.view)return;
+ setEntering(true);gateError('');
+ state.code=session.code;state.token=session.token;
+ try{
+  const response=await requestApi(roomPath()+'/state',{auth:true});
+  openRoom(response,session.token,'Rejoined room '+session.code+'.');
+ }catch(err){
+  if([401,404,410].includes(err.status)){
+   clearSession();
+   $('online-join-code').value=session.code;
+   gateError('Your saved seat is unavailable. You can join again if the lobby is still open.');
+  }else{
+   state.code=null;state.token=null;
+   gateError(err.message);
+  }
+ }finally{setEntering(false);}
+}
+$('online-rejoin').onclick=()=>void resumeRoom(savedRoomForEntry());
 $('online-create-form').onsubmit=async e=>{
- e.preventDefault();gateError('');
- $('online-create-button').disabled=true;
+ e.preventDefault();
+ if(state.entering)return;
+ setEntering(true);gateError('');
  try{
    const data=await requestApi('/api/rooms',{method:'POST',body:{
      name:$('online-host-name').value,
@@ -1081,36 +1156,28 @@ $('online-create-form').onsubmit=async e=>{
      gateError('The online room server needs the updated maths-kit Worker deployment before it can host this tile set.');
      return;
    }
-   state.token=data.token;saveRoomFromServer(data,{reset:true});
-    bindOnlineRoom(storage,state.view);
-    const rewards=ingestOnlineEvidence(storage,state.view).awarded;
-    if(rewards.length)showAchievementToast(rewards);
-    updateOnlineAwardLabel();
-    sessionStore();history.replaceState(null,'','#'+state.code);
-   connectSocket();showNotice('Room created. Share the code and invite your pilots.',false,'success');
+   openRoom(data,data.token,'Room created. Share the code and invite your pilots.',{newSeat:true});
  }catch(err){gateError(err.message);}
- finally{$('online-create-button').disabled=false;}
+ finally{setEntering(false);}
 };
 $('online-join-form').onsubmit=async e=>{
- e.preventDefault();gateError('');
+ e.preventDefault();
+ if(state.entering)return;
+ gateError('');
  const code=$('online-join-code').value.trim().toUpperCase();
- if(!codes.test(code)){gateError('Enter the six characters from the host.');return;}
- $('online-join-button').disabled=true;
+ if(!isRoomCode(code)){gateError('Enter the six characters from the host.');return;}
+ const saved=loadRoomSession(storage,code);
+ if(saved){await resumeRoom(saved);return;}
+ setEntering(true);
  try{
    const data=await requestApi('/api/rooms/'+code+'/join',{
      method:'POST',body:{name:$('online-join-name').value,avatar:state.alienDraft}
    });
-   state.token=data.token;saveRoomFromServer(data,{reset:true});
-    bindOnlineRoom(storage,state.view);
-    const rewards=ingestOnlineEvidence(storage,state.view).awarded;
-    if(rewards.length)showAchievementToast(rewards);
-    updateOnlineAwardLabel();
-    sessionStore();history.replaceState(null,'','#'+state.code);
-   connectSocket();showNotice('Joined room '+code+'. Waiting for the host.',false,'success');
+   openRoom(data,data.token,'Joined room '+code+'. Waiting for the host.',{newSeat:true});
  }catch(err){gateError(err.message);}
- finally{$('online-join-button').disabled=false;}
+ finally{setEntering(false);}
 };
-$('online-leave-lobby').onclick=async()=>{
+async function leaveLobby(){
  if(!state.view||state.view.phase!=='lobby'||state.busy)return;
  state.busy=true;render();
  try{
@@ -1120,17 +1187,23 @@ $('online-leave-lobby').onclick=async()=>{
  }catch(err){
    gateError(err.message);
  }finally{state.busy=false;render();}
+}
+$('online-leave-lobby').onclick=()=>{
+ if(state.busy)return;
+ showDialog('ROOM '+state.code,'Give up your seat?',
+  'Use Back to Mission Control to step away and keep your seat. Leaving the lobby frees your seat for another pilot.',
+  [{label:'KEEP MY SEAT',primary:true},{label:'LEAVE LOBBY',action:leaveLobby}]);
 };
-function launchFromSetup(){
+function launchFromSetup(mode){
  let data;
  try{
   const raw=sessionStorage.getItem('equa-nova.pending-launch.v1');
-  if(!raw)return;
+  if(!raw)return false;
   sessionStorage.removeItem('equa-nova.pending-launch.v1');
   data=JSON.parse(raw);
- }catch{return;}
- if(!data||data.version!==1||!['host','join'].includes(data.mode)||
-   !Array.isArray(data.names)||typeof data.names[0]!=='string'||data.names[0].length>20)return;
+ }catch{return false;}
+ if(!data||data.version!==1||data.mode!==mode||
+   !Array.isArray(data.names)||typeof data.names[0]!=='string'||data.names[0].length>20)return false;
  state.alienDraft=safePilotAlien(data.avatars?.[0],0);
  renderPilotPicker();
  if(data.mode==='host'){
@@ -1146,27 +1219,19 @@ function launchFromSetup(){
   $('online-join-code').value=typeof data.code==='string'?data.code:'';
   $('online-join-form').requestSubmit();
  }
+ return true;
 }
-async function restore(){
- let previous;
- try{previous=JSON.parse(storage?.getItem(ONLINE_SESSION_KEY)||'null');}catch{}
+function restore(){
  const invite=location.hash.slice(1).toUpperCase();
- if(codes.test(invite))$('online-join-code').value=invite;
- if(previous&&codes.test(previous.code)&&typeof previous.token==='string'&&
-   (!codes.test(invite)||invite===previous.code)){
-   state.code=previous.code;state.token=previous.token;
-   try{
-     const response=await requestApi(roomPath()+'/state',{auth:true});
-     saveRoomFromServer(response,{reset:true});
-     connectSocket();showNotice('Reconnected to room '+state.code+'.',false,'success');
-   }catch(err){
-     if([401,404,410].includes(err.status))clearSession();
-     gateError(err.message);
-   }
- }else {showEntry();launchFromSetup();}
+ if(isRoomCode(invite))$('online-join-code').value=invite;
+ else{
+  const setup=new URLSearchParams(location.search).get('setup');
+  if(['host','join'].includes(setup)&&launchFromSetup(setup))return;
+ }
+ void resumeRoom(savedRoomForEntry());
 }
 window.setInterval(()=>{
- if(!state.view)return;
+ if(state.view?.phase!=='playing')return;
  const match=current();
  if(match?.deadline)$('online-clock').textContent=formatTime(match.deadline-Date.now());
  if(match?.gameDeadline){
@@ -1179,19 +1244,30 @@ window.setInterval(()=>{
   }
  }
 },250);
-// Event-first syncing: hibernating room WebSockets deliver every authoritative
-// revision. Avoid repeated HTTP+Durable Object reads while the socket is live.
-// Only fall back to bounded polling while the connection is unavailable.
+// The socket delivers revisions. Poll while disconnected and verify that an
+// otherwise idle socket still responds, including after a network change.
 window.setInterval(()=>{
- if(state.view&&!state.busy&&!document.hidden&&state.connection!=='live')void refreshRoom();
-},30000);
-document.addEventListener('visibilitychange',()=>{
+ if(!state.view||document.hidden)return;
+ if(state.connection!=='live'){void refreshRoom();return;}
+ const idle=Date.now()-state.lastSocketSignal;
+ if(idle>=15000){
+  setConnection('reconnecting');
+  state.ws?.close();
+  void refreshRoom();
+ }else if(idle>=10000&&state.ws?.readyState===WebSocket.OPEN){
+  state.ws.send('ping');
+ }
+},5000);
+function syncVisibleRoom(){
  if(document.hidden||!state.view)return;
  if(!state.ws&&!state.reconnectTimer)connectSocket();
- if(!state.busy)void refreshRoom();
-});
+ void refreshRoom();
+}
+document.addEventListener('visibilitychange',syncVisibleRoom);
+window.addEventListener('online',syncVisibleRoom);
+window.addEventListener('pageshow',event=>{if(event.persisted)syncVisibleRoom();});
 window.addEventListener('keydown',event=>{
- if($('online-dialog').open||!$('online-gate').hidden||!canPlan())return;
+ if($('online-dialog').open||!$('online-gate').hidden||!myTurn())return;
  if(event.key==='='||event.key==='Enter'&&document.activeElement===$('equals-tile')){
    state.selected='equals';render();return;
  }
@@ -1212,6 +1288,6 @@ void loadPilotArtwork().then(()=>{
  if(state.view)render();
 });
 render();
-void restore();
+restore();
 
 initBoardZoom();

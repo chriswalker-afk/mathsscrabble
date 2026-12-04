@@ -67,6 +67,15 @@ try{
  assert.equal(await page.locator('#ceremony-readout').isVisible(),true);
  await page.waitForFunction(()=>parseFloat(document.querySelector('#reactor-transfer-fill').style.width)>0,
    {timeout:4000});
+ await page.setViewportSize({width:1212,height:500});
+ const transferLayout=await page.evaluate(()=>{
+   const portrait=document.querySelector('.pilot-emblem').getBoundingClientRect();
+   const score=document.querySelector('#score-btn').getBoundingClientRect();
+   const footer=document.querySelector('.bottom-strip').getBoundingClientRect();
+   return {portraitWidth:portrait.width,portraitHeight:portrait.height,scoreBottom:score.bottom,footerTop:footer.top};
+ });
+ assert.ok(transferLayout.portraitHeight>=70&&transferLayout.portraitHeight===transferLayout.portraitWidth);
+ assert.ok(transferLayout.scoreBottom<=transferLayout.footerTop);
  const stored=JSON.parse(await page.evaluate(()=>localStorage.getItem('equa-nova.sector-run.v1')));
  assert.ok(stored.score>0);
  await page.locator('#skip-ceremony').click();
@@ -79,6 +88,7 @@ try{
   'transfer decoration must reset on completion');
  assert.equal(await page.locator('#board-frame #energy-burst').count(),0);
  await page.locator('#modal-actions button').last().click();
+ await page.setViewportSize({width:1366,height:768});
  await page.screenshot({path:'/tmp/equanova-reactor-pass-c-desktop.png',fullPage:true});
  await page.close();
  const drift=await browser.newPage({viewport:{width:390,height:844}});

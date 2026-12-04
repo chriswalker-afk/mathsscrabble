@@ -6,7 +6,8 @@ import {summarizeBag} from './bag-inventory.js';
 import {acceptPilotAlien,isValidPilotAlien,safePilotAlien} from './alien/profiles.js';
 import {TILE_SET_BY_ID,normalizeTileSet,kitRackSize} from './tile-sets.js';
 import {makeLocalMatch,readyLocalTurn,scoreLocalTurn,passLocalTurn,
-  exchangeLocalTiles,localStandings,isLocalTimerExpired,isGameTimerExpired,finishTimedMatch,GAME_TIMER_OPTIONS} from './multiplayer.js';
+  exchangeLocalTiles,localStandings,isLocalTimerExpired,isGameTimerExpired,
+  finishMatch,finishTimedMatch,GAME_TIMER_OPTIONS} from './multiplayer.js';
 import {onlineRoomScope,onlineSeatEvidence,registerOnlineLobby,registerOnlineJoin,
  registerOnlineStart,registerOnlineScored,registerOnlineFinish,registerOnlineCallout} from './achievements/online-milestones.js';
 
@@ -159,7 +160,8 @@ export function startOnlineMatch(room,hash,request,now=Date.now(),rng=randomFloa
  return {room:registerOnlineStart(updated),result};
 }
 function receivedPlacement(match,placements){
- if(!Array.isArray(placements)||placements.length<3||placements.length>Math.min(SIZE,kitRackSize(match.tileSet)+3))
+ // A connected equation can be completed with just one new tile.
+ if(!Array.isArray(placements)||placements.length<1||placements.length>Math.min(SIZE,kitRackSize(match.tileSet)+1))
   throw new OnlineError('Place one complete equation using your own tiles.');
  const pending={},ids=new Set(),rack=match.players[match.current].rack;
  for(const raw of placements){
@@ -192,11 +194,16 @@ export function takeOnlineAction(room,hash,request,now=Date.now(),rng=randomFloa
  if(replay)return {room,replayed:true,result:replay.result};
  if(room.phase!=='playing'||room.match?.phase!=='playing')throw new OnlineError('The match is not accepting turns.',409);
  if(isGameTimerExpired(room.match,now))throw new OnlineError('The game timer has expired; refresh the room.',409);
- if(index!==room.match.current)throw new OnlineError('It is not your turn.',403);
- if(room.turnSeconds&&isLocalTimerExpired(room.match,now))
+ const ending=request.type==='end-match';
+ if(ending&&index!==0)throw new OnlineError('Only the room host can end the match.',403);
+ if(!ending&&index!==room.match.current)throw new OnlineError('It is not your turn.',403);
+ if(!ending&&room.turnSeconds&&isLocalTimerExpired(room.match,now))
   throw new OnlineError('Your timer has expired; refresh the room.',409);
  let match, result, scored=null;
- if(request.type==='score'){
+ if(ending){
+   match=finishMatch(room.match,'host-ended');
+   result={type:'match-ended',by:index};
+ }else if(request.type==='score'){
    const pending=receivedPlacement(room.match,request.placements);
    try{
      const done=scoreLocalTurn({...room.match,pending,placementOrder:Object.keys(pending).map(Number)});

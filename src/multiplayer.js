@@ -51,8 +51,11 @@ export function isGameTimerExpired(match,now=Date.now()){
 }
 export function finishTimedMatch(match,now=Date.now()){
  if(!isGameTimerExpired(match,now))return match;
+ return finishMatch(match,'time-limit');
+}
+export function finishMatch(match,reason){
  const complete={...match,phase:'finished',deadline:0,pending:{},placementOrder:[],
-   finishedReason:'time-limit',freeExchangeUsed:false};
+   finishedReason:reason,freeExchangeUsed:false};
  return {...complete,finalScores:localStandings(complete)};
 }
 export function readyLocalTurn(match,now=Date.now()){
@@ -256,7 +259,7 @@ export function validLocalMatch(match){
       validInteger(x.player,0,match.players.length-1)&&validInteger(x.turn,1,100000)&&
       validInteger(x.points,0,1000000)))return false;
  if(match.phase==='finished'){
-   if(!['stalled','rack-cleared','time-limit'].includes(match.finishedReason)||Object.keys(match.pending).length)return false;
+   if(!['stalled','rack-cleared','time-limit','host-ended'].includes(match.finishedReason)||Object.keys(match.pending).length)return false;
    if(!Array.isArray(match.finalScores)||match.finalScores.length!==match.players.length)return false;
    const expected=localStandings(match);
    if(match.finalScores.some((x,i)=>x.index!==expected[i].index||x.net!==expected[i].net||

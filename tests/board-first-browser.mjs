@@ -24,6 +24,7 @@ async function dimensions(){
       position:c.position,flexDirection:c.flexDirection,overflowX:c.overflowX};
    }).filter(x=>x.width>0&&x.right>innerWidth+4).sort((a,b)=>b.right-a.right).slice(0,13),
    telemetry:rect('.left-panel'),board:rect('#board-frame'),
+   emblem:rect('.pilot-emblem'),footer:rect('.bottom-strip'),
    preview:rect('#equation-preview'),rack:rect('.rack-section'),score:rect('#score-btn'),
    systems:rect('#ship-systems-drawer'),gadgets:rect('#gadget-drawer'),zone:rect('#drift-zone-map')
   };
@@ -43,6 +44,8 @@ try{
 
  for(const size of [{width:1366,height:768,minBoard:485},
                     {width:1280,height:720,minBoard:450},
+                    {width:1366,height:600,minBoard:320},
+                    {width:1212,height:500,minBoard:220},
                     {width:1024,height:768,minBoard:475},
                     {width:768,height:1024,minBoard:620},
                     {width:390,height:844,minBoard:335},
@@ -61,9 +64,18 @@ try{
   assert.ok(d.scroll.width<=size.width+3,'no horizontal scrolling: '+JSON.stringify(d));
   assert.ok(d.board.x>=0&&d.board.right<=size.width+3,'board stays inside viewport');
   if(size.width>=1024) {
-   assert.ok(d.score.bottom<=size.height-15,'Score must stay above desktop footer');
+   assert.ok(d.score.bottom<=d.footer.y,'Score must stay above desktop footer');
    assert.ok(d.scroll.height<=size.height+4,'laptop must not scroll vertically');
    assert.ok(d.telemetry.right<d.board.x,'score rail remains to board left');
+   assert.ok(d.emblem.width>=70&&Math.abs(d.emblem.width-d.emblem.height)<=1,
+    'the Mission Telemetry portrait must remain square: '+JSON.stringify(d.emblem));
+  }
+  if(size.height===500){
+   // The viewport gets shorter, so FIT must scale the whole 19×19 board down.
+   await page.waitForFunction(()=>{
+    const view=document.querySelector('#board-viewport');
+    return view.scrollHeight<=view.clientHeight+1&&view.scrollWidth<=view.clientWidth+1;
+   });
   }
   if(size.width===390){
    assert.ok(d.score.bottom<=d.scroll.height+1,'phone Score must remain reachable by vertical scrolling');
@@ -72,7 +84,13 @@ try{
   if([1366,1280,768,390].includes(size.width))
    await page.screenshot({path:'/tmp/equanova-board-first-'+size.width+'.png',fullPage:true});
  }
+ await page.setViewportSize({width:1212,height:420});
+ await page.mouse.move(1000,170);
+ await page.mouse.wheel(0,400);
+ await page.waitForFunction(()=>scrollY>0);
+ assert.ok((await dimensions()).score.bottom<=420,'extremely short windows can scroll to the turn controls');
  await page.setViewportSize({width:390,height:844});
+ await page.evaluate(()=>window.scrollTo(0,0));
  await page.locator('.board-info-popover summary').click();
  assert.equal(await page.locator('.board-info-popover').evaluate(e=>e.open),true);
  assert.equal(await page.locator('.board-info-popover .legend-square').count(),4);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {SIZE,pos,makeTile} from '../src/engine.js';
+import {SIZE,pos,makeTile,scoreMove,validateMove} from '../src/engine.js';
 import {
  OnlineError,roomCode,cleanRoomCode,cleanPilotName,makeOnlineLobby,
  joinOnlineLobby,leaveOnlineLobby,startOnlineMatch,takeOnlineAction,
@@ -155,12 +155,20 @@ test('server validates real BIDMAS, scores exactly once and moves turn',()=>{
  const ok=takeOnlineAction(room,H,request(room.revision,'score','score-correct12345',{placements:data}),3000);
  assert.equal(ok.result.type,'scored');
  assert.equal(ok.result.move.text,'8+4=12');
+ assert.equal(ok.result.points.total,23);
  assert.equal(ok.room.match.players[0].score,before+ok.result.points.total);
  assert.equal(ok.room.match.players[1].score,0);
  assert.equal(ok.room.match.current,1);
  assert.equal(ok.room.match.phase,'playing');
  assert.equal(ok.room.revision,room.revision+1);
  assert.equal(ok.room.match.board[pos(9,9)].value,'=');
+ const outgoing=viewOnlineRoom(ok.room,H,3000).match;
+ const incoming=viewOnlineRoom(ok.room,A,3000).match;
+ assert.deepEqual(outgoing.board,incoming.board);
+ assert.equal(outgoing.rack.length,8,'the outgoing pilot already has their replacement tiles');
+ assert.ok(outgoing.rack.every(tile=>!data.some(placed=>placed.tileId===tile.id)));
+ assert.deepEqual(incoming.rack,room.match.players[1].rack);
+ assert.deepEqual(outgoing.players,incoming.players);
  assert.equal(allPhysical(ok.room).length,151);
  assert.equal(JSON.stringify(room),original,'pure move transition must not mutate original');
  const again=takeOnlineAction(ok.room,H,
@@ -170,6 +178,66 @@ test('server validates real BIDMAS, scores exactly once and moves turn',()=>{
  assert.equal(again.room.match.players[0].score,ok.room.match.players[0].score);
  assert.throws(()=>takeOnlineAction(ok.room,H,
    request(ok.room.revision,'pass','wrong-player1234'),3005),/not your turn/i);
+});
+test('a connected online equation can score with one or two new tiles',()=>{
+ for(const extra of [['0'],['0','+']]){
+  const lobby=makeGoodOpening(started());
+  const {room}=takeOnlineAction(lobby,H,request(lobby.revision,'score','connected-opening-1',
+   {placements:placements(lobby)}),3000);
+  const match=room.match,bag=[...match.bag],rack=[...match.players[1].rack];
+  const pending={},data=[];
+  for(const [offset,value] of extra.entries()){
+   let tile=rack.find(t=>t.value===value);
+   if(!tile){
+    const bagIndex=bag.findIndex(t=>t.value===value);
+    const rackIndex=rack.findIndex(t=>!extra.includes(t.value));
+    assert.ok(bagIndex>=0&&rackIndex>=0);
+    tile=bag.splice(bagIndex,1)[0];
+    bag.push(rack[rackIndex]);
+    rack[rackIndex]=tile;
+   }
+   const index=pos(9,6-extra.length+offset);
+   pending[index]=tile;
+   data.push({index,tileId:tile.id,value});
+  }
+  const fixture={...room,match:{...match,bag,players:[match.players[0],{...match.players[1],rack}]}};
+  const move=validateMove(match.board,pending);
+  const result=takeOnlineAction(fixture,A,request(room.revision,'score','connected-followup-1',
+   {placements:data}),4000);
+  assert.equal(result.result.move.text,extra.join('')+'8+4=12');
+  assert.deepEqual(result.result.points,scoreMove(match.board,pending,move));
+  assert.equal(result.result.points.crossing,5);
+  assert.equal(result.room.match.players[1].score,result.result.points.total);
+  assert.equal(result.room.match.players[0].score,23);
+  assert.equal(result.room.match.current,0);
+ }
+});
+test('the host can end a live match during another pilot’s turn',()=>{
+ const initial=makeGoodOpening(started({timer:60}));
+ const {room}=takeOnlineAction(initial,H,request(initial.revision,'score','host-ending-opening',
+  {placements:placements(initial)}),3000);
+ assert.equal(room.match.current,1);
+ const end=request(room.revision,'end-match','end-match-request-1');
+ assert.throws(()=>takeOnlineAction(room,A,end,4000),/only the room host/i);
+ const {room:ended,result}=takeOnlineAction(room,H,end,4000);
+ assert.deepEqual(result,{type:'match-ended',by:0});
+ assert.equal(ended.phase,'finished');
+ assert.equal(ended.match.finishedReason,'host-ended');
+ assert.equal(ended.match.deadline,0);
+ assert.deepEqual(ended.match.board,room.match.board);
+ assert.deepEqual(ended.match.players,room.match.players);
+ const host=viewOnlineRoom(ended,H,4000),guest=viewOnlineRoom(ended,A,4000);
+ assert.equal(guest.match.reason,'host-ended');
+ assert.deepEqual(host.match.standings,guest.match.standings);
+ for(const player of host.match.standings){
+  const rack=room.match.players[player.index].rack;
+  assert.equal(player.net,player.gross-rack.reduce((total,tile)=>total+tile.points,0));
+ }
+ assert.equal(roomWakeAt(ended),ended.expiresAt);
+ assert.equal(timeOutOnlineTurn(ended,100000).changed,false);
+ assert.equal(takeOnlineAction(ended,H,end,4100).replayed,true);
+ assert.throws(()=>takeOnlineAction(ended,A,request(ended.revision,'pass','after-host-ended-1'),4100),
+  /not accepting turns/i);
 });
 test('false equations, forged values, duplicates, wrong owner and stale revisions are rejected without consuming a turn',()=>{
  const room=makeGoodOpening(started());
