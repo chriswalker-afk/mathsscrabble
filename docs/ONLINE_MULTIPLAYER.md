@@ -2,6 +2,8 @@
 
 Online Rooms is the fourth EQUA//NOVA mode. From Mission Control open **ONLINE ROOMS**. One player creates a room; one to three other pilots join with a six-character code or invitation link, each on their own device. The host selects one of four mathematical tile kits, a limit of two, three or four players and an optional 60-, 90- or 120-second timer (or Off). The chosen kit is fixed for the room and appears in every player's lobby. The host may begin once at least two pilots have joined.
 
+To return after closing or leaving the game page, use **Multiplayer → Rejoin room** or reopen the original invite in the same browser. The saved seat restores the player's rack, score and current turn. In the lobby, the **Back to Mission Control** link keeps the seat available for rejoining. **Leave Lobby** asks before freeing the seat.
+
 ## Alien Lab pilot identities (Pass B)
 
 Before hosting or joining, choose a friendly alien on the Online Rooms entry screen: select a starter, **SURPRISE ME**, or **USE MY SAVED ALIEN** (from [Alien Lab](../alien-lab.html)). The same picker moves into the waiting lobby, where each player can change **only their own** creature. All connected players see the approved public design; after the host starts, profiles are locked for the match. Reconnecting with the original private access key restores the identical character, without any request to repeat setup.
@@ -19,9 +21,10 @@ All turns are processed by a Cloudflare Worker and one SQLite-backed Durable Obj
 - Each authenticated snapshot includes the shared board, room settings, public scores, aggregate remaining bag inventory and ONLY the requesting player's own rack. Other players' rack contents are never included.
 - Host-controlled start, unique action IDs, revision checks and server validation prevent stale/double moves and incorrect score claims.
 - Correct equations use the existing tile-by-tile score animation only AFTER the authoritative server awards points; wrong equations can be corrected without losing a turn.
+- After an accepted move, all players see the committed equation and updated score. The outgoing player's private rack is refilled from the remaining bag immediately. Placement, exchange and pass are available on that player's next turn.
 - Automatic Durable Object alarms enforce timed turns even while no browsers are connected. A timeout cancels pending local placement and passes the turn.
-- A match ends when a rack empties with the bag empty, or after two complete cycles without scoring. Remaining tile points are deducted; highest net score wins. Equal highest net scores tie.
-- Room revisions are broadcast over hibernating WebSockets without secrets, tiles or personalised data. Clients fetch their own protected snapshot after each notification. While the WebSocket is healthy, clients do **not poll**. During disconnection they poll every 30 seconds while visible, reconnect with bounded backoff (up to 60 seconds), and stop unnecessary background-tab reconnects.
+- A match ends when a rack empties with the bag empty, after two complete cycles without scoring, when the game timer expires, or when the host confirms **End Match**. The host can do this during any player's turn. Remaining tile points are deducted, highest net score wins, and equal highest net scores tie.
+- Room revisions are broadcast over hibernating WebSockets without secrets, tiles or personalised data. Clients fetch their own protected snapshot after each notification. While the WebSocket is healthy, clients use a heartbeat during idle periods. During disconnection they poll every five seconds while visible and reconnect with bounded backoff up to 60 seconds.
 - Room lifetime is six hours while waiting in the lobby, 24 hours of inactivity during play and six hours after finishing.
 - Private access keys are stored in the player's browser storage for reload/reconnection. The invitation link includes only the room code, never the access key.
 
@@ -29,7 +32,7 @@ This is anonymous classroom play rather than account-backed identity. Anyone wit
 
 ## Deployment — required before the public website can create real rooms
 
-GitHub Pages is a static website. The Cloudflare room Worker is a **SEPARATE deployment** and a PR does not publish it. **Redeploy this Worker after merging the multiplayer tile-kit change; otherwise the older Worker may ignore the host's requested kit.** The frontend refuses to proceed when an older server cannot confirm a nonstandard kit. The repository includes cloudflare.config.ts for the new Cloudflare CLI (cf), and exports the GameRoom SQLite Durable Object. There is deliberately no Wrangler configuration.
+GitHub Pages hosts the static client. Deploy the Cloudflare room Worker from the same merged commit to enable connected equations that add just one or two tiles and the host's **End Match** action. The repository includes cloudflare.config.ts for the Cloudflare CLI (cf) and exports the GameRoom SQLite Durable Object.
 
 1. Install the Cloudflare CLI and sign in to the Cloudflare account responsible for mrwalkermaths.com:
 

@@ -1,4 +1,4 @@
-# Alien Radio and private rack planning · Signal Clash
+# Alien Radio and private racks · Signal Clash
 
 ## Student behaviour
 
@@ -6,7 +6,7 @@ Each player can select a fixed non-verbal Alien Radio transmission (alien-langua
 
 The rules enforce **one transmission per authenticated player in each global turn**, even when it is another player's turn. The button stays available to view the gallery or recent transmissions after sending, but choices are disabled until the shared turn changes. Messages use the same live WebSocket revision updates as board moves (with polling fallback). A short-lived announcement includes the sender's name for assistive technology. The visual bubble fades when it is no longer recent and respects reduced-motion settings.
 
-All players can drag to rearrange their own racks and place, move, return, or undo tentative tiles on **their private board view** while waiting. They can inspect the usual equation feedback and score preview. These draft placements are client-only: they never reach the room server until that player's turn and a deliberate **Score** submission. Pass and Swap remain turn-locked. After another player scores, only conflicting draft squares or no-longer-owned tiles are returned, with a warning; all other tentative placements survive.
+All players can rearrange their own racks while waiting and see the latest scored tiles on the shared board. Only the active player can place tiles, pass or swap. A move appears on every board after the player selects **Score** and the room server accepts the equation.
 
 ## Radio catalogue and achievements
 
@@ -34,4 +34,4 @@ The Durable Object serially validates the authenticated room seat, a whitelisted
 
 **Deploy the GitHub client and Cloudflare room Worker from the same merged commit.** Deploying only the website will leave `/callout` unavailable. The Worker change is additive to the SQLite Durable Object stored room and preserves old rooms with no callout fields (with empty/default radio history).
 
-Test coverage includes `tests/online-callouts.test.js`, the two-device mocked `tests/online-browser.mjs`, actual Cloudflare `tests/online-worker-runtime.mjs`, achievement catalogue/engine/store tests, and existing release/browser tests. After merge and worker deploy, smoke-test two separate phones and a laptop, including stale draft reconciliation, one-per-turn blocking and avatar identity.
+Test coverage includes `tests/online-callouts.test.js`, the two-device mocked `tests/online-browser.mjs`, actual Cloudflare `tests/online-worker-runtime.mjs`, achievement catalogue/engine/store tests, and existing release/browser tests. After merge and worker deploy, smoke-test two separate phones and a laptop, including shared board updates, one-per-turn blocking and avatar identity.
